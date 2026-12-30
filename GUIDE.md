@@ -17,8 +17,19 @@ The window has photos on the left, the preview in the middle, and controls on
 the right grouped as **Process**, **Rotate result**, **Crop result**, **Fix from
 source**, and **Save**. The title bar shows the version.
 
-Add or drop photos, choose processing settings, and click **Process all** or
-**Process selected**. By default, processing produces unsaved previews.
+On startup, the app asks whether to load the U-2-Net background-removal model.
+You can choose **No** to defer loading; it will ask again when processing
+first requires background removal. Loading runs in the background. The
+portable app uses its bundled model; a source installation may download it if
+it is not cached. The separate OCR model is loaded when text orientation is
+used. **Use selection as-is** does not need the background-removal model.
+
+Click **Add photos** to open the Downloads folder, or drop photos into the
+window. If photos are already present, choose **Extend current batch** or
+**Start new batch**. Starting a new batch asks before discarding unsaved
+previews; canceling the file picker leaves the current batch unchanged.
+Choose processing settings, and click **Process all** or **Process selected**.
+By default, processing produces unsaved previews.
 Select each photo in the list to review it. **Show source** and **Show result**
 switch views; the one you are already looking at is greyed out. Rotation and
 crop controls work only on the result.
@@ -34,7 +45,8 @@ Click **Save selected** or **Save all** to save PNGs next to the originals as
 `name-processed.png`. Numbers are added when necessary so existing files are
 never overwritten. To save immediately after processing, enable **Save
 automatically**; later manual adjustments must still be saved. Closing
-the app or reprocessing an image prompts before discarding unsaved previews.
+the app, starting a new batch, or reprocessing an image prompts before
+discarding unsaved previews.
 Previews are held in memory until saved or the app is closed, so process
 smaller batches if memory is limited.
 

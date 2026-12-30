@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QObject, QPoint, QRect, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRect, QStandardPaths, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QListWidget,
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from game_image_helper import __version__
 from game_image_helper.batch import BatchResult, add_crop, edited_image, save_new_png
-from game_image_helper.processing import Options, process_image
+from game_image_helper.processing import Options, model_session, process_image
 
 
 class ImagePreview(QLabel):
@@ -121,6 +121,19 @@ class BatchWorker(QObject):
         self.finished.emit()
 
 
+class ModelWorker(QObject):
+    finished = Signal(str)
+
+    @Slot()
+    def run(self):
+        try:
+            model_session()
+        except Exception as error:
+            self.finished.emit(f"{type(error).__name__}: {error}")
+        else:
+            self.finished.emit("")
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -137,6 +150,9 @@ class Window(QMainWindow):
         self.batch_outcomes = []
         self.showing_source = False
         self.busy = False
+        self.model_loaded = False
+        self.model_error = ""
+        self.pending_work = None
 
         self.list = QListWidget()
         self.preview = ImagePreview()
@@ -267,27 +283,80 @@ class Window(QMainWindow):
         self.update_controls()
 
     def dragEnterEvent(self, event):
-        if self.worker_thread is None and event.mimeData().hasUrls():
+        if not self.busy and event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-        if self.worker_thread is None:
-            self.add_paths(paths)
+        if not self.busy and paths:
+            choice = self.choose_batch()
+            if choice is not None:
+                self.add_paths(paths, replace=choice)
             event.acceptProposedAction()
 
     def add_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Select photos", "", "Images (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff)")
-        self.add_paths(paths)
+        choice = self.choose_batch()
+        if choice is None:
+            return
+        downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Select photos", downloads or str(Path.home()),
+            "Images (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff)",
+        )
+        self.add_paths(paths, replace=choice)
 
-    def add_paths(self, paths):
-        for value in paths:
-            path = Path(value)
-            if path.is_file() and path not in self.paths:
+    def choose_batch(self):
+        if not self.paths:
+            return False
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Add photos")
+        dialog.setText("Add photos to the current batch or start a new batch?")
+        extend = dialog.addButton("Extend current batch", QMessageBox.ButtonRole.AcceptRole)
+        new = dialog.addButton("Start new batch", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(extend)
+        dialog.exec()
+        if dialog.clickedButton() == extend:
+            return False
+        if dialog.clickedButton() == new:
+            return True
+        return None
+
+    def add_paths(self, paths, replace=False):
+        if not paths:
+            return
+        valid = [Path(value) for value in paths if Path(value).is_file()]
+        if not valid:
+            QMessageBox.information(self, "No photos", "No readable file paths were selected.")
+            return
+        if replace:
+            if any(outcome.dirty for outcome in self.outcomes.values()):
+                answer = QMessageBox.question(
+                    self, "Discard unsaved previews?",
+                    "Starting a new batch discards unsaved previews and adjustments. Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            self.list.blockSignals(True)
+            self.list.clear()
+            self.list.blockSignals(False)
+            self.paths.clear()
+            self.outcomes.clear()
+            self.current_image = None
+            self.showing_source = False
+            self.preview.image = None
+            self.preview.clear()
+            self.preview.setText("Add photos to begin.")
+            self.preview.clear_selection()
+            self.progress.setValue(0)
+        for path in valid:
+            if path not in self.paths:
                 self.paths.append(path)
                 self.list.addItem(path.name)
         if self.list.currentRow() < 0 and self.paths:
             self.list.setCurrentRow(0)
+        self.update_controls()
 
     def selected_path(self):
         row = self.list.currentRow()
@@ -379,8 +448,66 @@ class Window(QMainWindow):
             return
         self.start_work([path], self.preview.selection, mode)
 
+    def ask_to_load_model(self):
+        return QMessageBox.question(
+            self, "Load background-removal model?",
+            "Load the U-2-Net model used by rembg to remove image backgrounds? "
+            "It runs locally and can take a moment to load.\n\n"
+            "The portable app uses its bundled model. When running from source, "
+            "rembg may download the model (about 176 MB) if it is not cached. "
+            "Photos are not uploaded for background removal.\n\n"
+            "Text orientation uses a separate OCR model when enabled.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        ) == QMessageBox.StandardButton.Yes
+
+    def prompt_model_at_startup(self):
+        if not self.busy and not self.model_loaded and self.ask_to_load_model():
+            self.load_model()
+
+    def load_model(self, pending_work=None):
+        self.pending_work = pending_work
+        self.model_error = ""
+        self.set_busy(True)
+        self.status.setText("Loading the U-2-Net background-removal model locally...")
+        self.progress.setRange(0, 0)
+        self.worker_thread = QThread(self)
+        self.worker = ModelWorker()
+        self.worker.moveToThread(self.worker_thread)
+        self.worker_thread.started.connect(self.worker.run)
+        self.worker.finished.connect(self.record_model_result)
+        self.worker.finished.connect(self.worker_thread.quit)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker_thread.finished.connect(self.on_model_finished)
+        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
+        self.worker_thread.start()
+
+    @Slot(str)
+    def record_model_result(self, error):
+        self.model_error = error
+
+    @Slot()
+    def on_model_finished(self):
+        self.worker_thread = None
+        self.worker = None
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        pending_work = self.pending_work
+        self.pending_work = None
+        if self.model_error:
+            self.set_busy(False)
+            self.status.setText("Background-removal model could not be loaded.")
+            QMessageBox.critical(self, "Model loading failed", self.model_error)
+            return
+        self.model_loaded = True
+        if pending_work is not None:
+            self.begin_batch(*pending_work)
+        else:
+            self.set_busy(False)
+            self.status.setText("Background-removal model loaded. Add photos or process a batch.")
+
     def start_work(self, paths, selection=None, mode=None):
-        if self.worker_thread is not None:
+        if self.busy:
             return
         if any(self.outcomes.get(path) and self.outcomes[path].dirty for path in paths):
             answer = QMessageBox.question(
@@ -390,6 +517,13 @@ class Window(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        if mode != "rectangle" and not self.model_loaded:
+            if self.ask_to_load_model():
+                self.load_model((paths, selection, mode))
+            return
+        self.begin_batch(paths, selection, mode)
+
+    def begin_batch(self, paths, selection, mode):
         self.total, self.done = len(paths), 0
         self.batch_outcomes = []
         self.progress.setRange(0, self.total)
@@ -525,8 +659,8 @@ class Window(QMainWindow):
         self.show_current()
 
     def closeEvent(self, event):
-        if self.worker_thread is not None:
-            QMessageBox.information(self, "Processing", "Wait for the current batch to finish before closing.")
+        if self.busy:
+            QMessageBox.information(self, "Working", "Wait for model loading or processing to finish before closing.")
             event.ignore()
         elif any(outcome.dirty for outcome in self.outcomes.values()):
             answer = QMessageBox.question(
@@ -545,4 +679,5 @@ def main():
     app = QApplication(sys.argv)
     window = Window()
     window.show()
+    QTimer.singleShot(0, window.prompt_model_at_startup)
     return app.exec()
